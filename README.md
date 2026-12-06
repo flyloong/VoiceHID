@@ -6,6 +6,10 @@
 
 实物测试搭建。左侧是 MAX78000FTHR 和 CH582 发送端，右侧是 2.4 GHz USB 接收端与测试用麦克风。
 
+## 硬件连接
+
+![VoiceHID 硬件连接图，标出板间 UART、共地、蓝牙与 2.4 GHz 模式以及外接调试串口](docs/images/hardware-wiring.png)
+
 ## 固件
 
 四个固件工程的基线版本为 `1.0.0`。串口的模型标识用于核对所选模型。
@@ -26,6 +30,8 @@
 本版提供两套量化模型、固件源码和本地构建脚本。MAX78000 的 CNN 文件和自检数据由下载者用 ai8x-synthesis 在本地生成。CH582 的驱动、启动文件和预编译库由本地 WCH EVT 提供。
 
 ## 采集、训练和测量
+
+![VoiceHID 软件流程图，涵盖板上实时识别、模型训练部署和电脑端延时测试](docs/images/software-flow.png)
 
 1. [板载录音与标注](docs/collect-and-label.md)。采集上下左右、闪防和非口令，试听核对后保存 WAV 与标注。
 2. [从 WAV 训练与部署](docs/train-and-deploy.md)。审核数据、切窗、训练、量化、重新生成 MAX78000 工程。
