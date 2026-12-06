@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VoiceHID · 板载录音与标注</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;background:#eef3f8;color:#17263a;margin:0}
+main{max-width:850px;margin:auto;padding:24px}section{background:white;border:1px solid #cbd8e5;border-radius:12px;margin:14px 0;padding:18px}
+h1,h2,p{margin:0 0 10px}h2{font-size:18px}.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+button,input,select{font:inherit;padding:5px 10px;border:1px solid #889caf;border-radius:6px;background:white;color:inherit}
+button.primary{background:#145f89;color:white;border-color:#145f89}button:disabled{opacity:.5}input{width:6em}
+audio{width:100%;margin:10px 0}canvas{width:100%;display:block;background:#eef3f8;border-radius:6px}
+.muted{color:#46596d}.error{color:#a42727}progress{width:100%}
+table{width:100%;border-collapse:collapse;margin-top:8px}th,td{text-align:left;padding:6px 9px;border-bottom:1px solid #dbe5ee}
+td button{min-width:4.5em}.speaking{color:#056b3d;font-size:22px;font-weight:bold}
+</style>
+<main>
+<h1>板载录音与标注</h1>
+<p>录制口令、普通讲话和静音。留出集请另录一轮，在开始录制前选好数据集。</p>
+<section>
+<div class="row"><label>录音内容 <select id="word"><option>上</option><option>下</option><option>左</option><option>右</option><option>防</option><option>闪</option><option>普通讲话</option><option>静音</option></select></label>
+<label>发音速度 <select id="speed"><option value="natural">自然</option><option value="fast">短促</option><option value="slow">稍慢</option></select></label>
+<label>数据集 <select id="split"><option value="train">训练</option><option value="heldout">留出</option></select></label>
+<button id="record" class="primary" disabled>开始录制</button><span id="device" class="muted">正在检查调试串口…</span></div>
+<p id="speedHint" class="muted"></p>
+<p id="status" role="status">用板载麦克风录 2 秒，无倒计时。看到“现在发音”时说一次。</p>
+<progress id="progress" max="2" value="0" hidden></progress>
+<p id="count" class="muted"></p>
+<table><thead><tr><th>口令</th><th>短促</th><th>自然</th><th>稍慢</th></tr></thead><tbody id="groups"></tbody></table>
+</section>
+<section id="review" hidden>
+<h2 id="title">试听与确认</h2>
+<p class="muted">核对蓝色区域的起止。点击波形设起点，Shift + 点击设终点，也可直接改秒数。口令录音有截断或重复发音时请重录。</p>
+<audio id="audio" controls></audio>
+<canvas id="wave" width="800" height="120" aria-label="录音波形"></canvas>
+<p class="row"><label>起点（秒） <input id="onset" type="number" min=".05" max="1.95" step=".001"></label>
+<label>终点（秒） <input id="end" type="number" min=".05" max="1.95" step=".001"></label><span id="duration"></span></p>
+<div class="row"><button id="preview">试听选区</button><button id="accept" class="primary">确认此条</button><button id="reject">丢弃／重录</button><span id="saved" role="status"></span></div>
+</section>
+<section><div class="row"><label>录音历史 <select id="history"></select></label><button id="load">读取</button></div></section>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const speeds={fast:'短促',natural:'自然',slow:'稍慢'},words=Array.from($('word').options,o=>o.value),duration=2;
+const hints={fast:'短促：像快速操作时那样，清楚地短说一声；不必故意吞字。',
+ natural:'自然：用平时控制游戏的音量和语速说一声。',
+ slow:'稍慢：完整、稍慢地说一声；不用故意把韵母拖很长。'};
+let available=false,busy=false,saving=false,polling=false,current=null,seen=null,pcm=null,listed=false,clipUrl=null,clipPlayer=null;
+async function api(path,data){
+  const response=await fetch(path,data===undefined?undefined:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  const result=await response.json();
+  if(!response.ok)throw Error(result.error||response.statusText);
+  return result;
+}
+function status(text,error=false){$('status').textContent=text;$('status').className=error?'error':'';}
+function bounds(){
+  const a=$('onset').valueAsNumber,b=$('end').valueAsNumber;
+  return .05<=a&&b-a>=.0799&&b<=1.95?[a,b]:null;
+}
+function controls(){
+  $('record').disabled=busy||saving||!available;$('word').disabled=busy||saving;$('speed').disabled=busy||saving;$('split').disabled=busy||saving;
+  for(const b of $('groups').querySelectorAll('button'))b.disabled=busy||saving;
+  $('accept').disabled=busy||saving||!current||!bounds();
+  $('preview').disabled=!current||!bounds();
+  $('reject').disabled=busy||saving||!current||current.rejected;
+  $('load').disabled=busy||saving||!$('history').value;
+}
+async function history(){
+  const rows=await api('/history'),selected=$('history').value;
+  $('history').replaceChildren();
+  for(const r of rows){
+    const o=new Option(r.utterance+' · '+speeds[r.speed]+' · '+(r.planned_split==='train'?'训练':'留出')+' · '+r.id.slice(0,8)+' · '+(r.confirmed?'已确认':r.rejected?'已丢弃':'待确认'),r.id);
+    $('history').append(o);
+  }
+  if(rows.some(r=>r.id===selected))$('history').value=selected;
+  const count=(word,speed,split)=>rows.filter(r=>r.utterance===word&&r.speed===speed&&r.planned_split===split&&r.confirmed).length;
+  $('groups').replaceChildren();
+  for(const word of words){
+    const tr=document.createElement('tr'),name=document.createElement('th');name.textContent=word;tr.append(name);
+    for(const speed of Object.keys(speeds)){
+      const n=count(word,speed,'train'),held=count(word,speed,'heldout');
+      const td=document.createElement('td'),b=document.createElement('button');b.textContent=n+' / '+held;b.type='button';
+      b.setAttribute('aria-label',word+' '+speeds[speed]+'，训练 '+n+'，留出 '+held);
+      b.onclick=()=>{$('word').value=word;$('speed').value=speed;showHint();};
+      td.append(b);tr.append(td);
+    }
+    $('groups').append(tr);
+  }
+  $('count').textContent='已确认 '+rows.filter(r=>r.confirmed).length+' 条。表格显示训练 / 留出数量。';
+  controls();
+}
+function draw(){
+  if(!pcm)return;
+  const c=$('wave'),g=c.getContext('2d'),w=c.width,h=c.height;
+  g.clearRect(0,0,w,h);
+  const interval=bounds();
+  $('duration').textContent=interval?'标注 '+Math.round(1000*(interval[1]-interval[0]))+' ms':'起止须在 0.05～1.95 秒内，间隔至少 80 ms';
+  if(interval){g.fillStyle='#b5dbef';g.fillRect(interval[0]/duration*w,0,(interval[1]-interval[0])/duration*w,h);}
+  let peak=1;for(const v of pcm)peak=Math.max(peak,Math.abs(v));
+  g.strokeStyle='#145f89';g.beginPath();
+  for(let i=0;i<w;i++){
+    let lo=0,hi=0;
+    for(let j=Math.floor(i*pcm.length/w);j<Math.floor((i+1)*pcm.length/w);j++){lo=Math.min(lo,pcm[j]);hi=Math.max(hi,pcm[j]);}
+    g.moveTo(i,h/2-lo/peak*h*.45);g.lineTo(i,h/2-hi/peak*h*.45);
+  }
+  g.stroke();controls();
+}
+function suggest(){
+  const env=[];
+  for(let i=0;i<pcm.length;i+=160){let total=0;for(let j=i;j<i+160;j++)total+=Math.abs(pcm[j]);env.push(total/160);}
+  const peak=Math.max(...env),noise=[...env].sort((a,b)=>a-b)[Math.floor(env.length/4)];
+  if(peak<Math.max(120,noise*5))return;
+  const keep=env.map((v,i)=>v>Math.max(60,noise*3,peak*.08)?i:-1).filter(i=>i>=0);
+  $('onset').value=Math.max(0,keep[0]*.01-.03).toFixed(3);
+  $('end').value=Math.min(duration,(keep.at(-1)+1)*.01+.03).toFixed(3);
+}
+async function load(id){
+  const [trace,response]=await Promise.all([api('/session?id='+id),fetch('/audio?id='+id)]);
+  if(!response.ok)throw Error('无法读取录音');
+  const samples=new Int16Array(await response.arrayBuffer(),44);
+  if(clipPlayer)clipPlayer.pause();
+  if(clipUrl)URL.revokeObjectURL(clipUrl);
+  clipPlayer=clipUrl=null;current=trace;pcm=samples;
+  $('audio').src='/audio?id='+id;
+  $('title').textContent='试听“'+current.utterance+'” · '+speeds[current.speed];
+  $('onset').value=current.analysis.onset_s??'';$('end').value=current.speech_end_s??'';
+  if(!$('onset').value&&!$('end').value){
+    if(trace.label==='blank'){$('onset').value=.05;$('end').value=1.95;}
+    else suggest();
+  }
+  $('saved').textContent=current.content_confirmed?'已保存 · '+(current.planned_split==='train'?'训练':'留出'):current.rejected?'已丢弃':'试听并核对边界后确认';
+  $('review').hidden=false;draw();
+}
+async function poll(){
+  if(polling||saving)return;
+  polling=true;
+  try{
+    const [s,d]=await Promise.all([api('/status'),api('/device')]);available=d.available;busy=s.busy;
+    $('device').textContent=available?d.port+' · 921600 · 2 秒':'未检测到 '+d.port+'，请连接外接串口';
+    $('progress').hidden=s.phase!=='recording';$('progress').value=Math.min(duration,s.elapsed);
+    if(s.busy||s.phase==='error')status(s.message,s.phase==='error');
+    if(s.phase==='recording')$('status').className='speaking';
+    if(!s.busy&&s.phase==='review'&&s.id&&s.id!==seen){await load(s.id);seen=s.id;listed=false;status('录音已保存，请试听并确认。');}
+    if(!listed){await history();listed=true;}
+  }catch(e){status(e.message,true);}finally{polling=false;controls();}
+}
+$('record').onclick=async()=>{
+  saving=true;busy=true;controls();
+  try{await api('/record',{utterance:$('word').value,speed:$('speed').value,split:$('split').value});$('review').hidden=true;status('正在连接板载麦克风…');}
+  catch(e){status(e.message,true);busy=false;}finally{saving=false;await poll();}
+};
+async function annotate(accepted){
+  if(!current||(accepted&&!bounds()))return;
+  saving=true;controls();
+  try{
+    const id=current.id,[onset,end]=accepted?bounds():[null,null];
+    await api('/annotate',{id,accepted,onset,end});await load(id);await history();
+    status(accepted?'确认已保存，可以录下一条。':'已丢弃，可以重录。');
+  }catch(e){$('saved').textContent=e.message;}finally{saving=false;controls();}
+}
+$('accept').onclick=()=>annotate(true);$('reject').onclick=()=>annotate(false);
+$('preview').onclick=async()=>{
+  const [start,end]=bounds();
+  const samples=pcm.subarray(Math.round(start*16000),Math.round(end*16000));
+  const bytes=new ArrayBuffer(44+2*samples.length),v=new DataView(bytes);
+  const ascii=(offset,text)=>{for(let i=0;i<text.length;i++)v.setUint8(offset+i,text.charCodeAt(i));};
+  ascii(0,'RIFF');v.setUint32(4,bytes.byteLength-8,true);ascii(8,'WAVEfmt ');
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+  ascii(36,'data');v.setUint32(40,2*samples.length,true);
+  for(let i=0;i<samples.length;i++)v.setInt16(44+2*i,samples[i],true);
+  $('audio').pause();
+  if(clipPlayer)clipPlayer.pause();
+  if(clipUrl)URL.revokeObjectURL(clipUrl);
+  clipUrl=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}));
+  clipPlayer=new Audio(clipUrl);
+  try{await clipPlayer.play();}catch(e){$('saved').textContent=e.message;}
+};
+$('load').onclick=async()=>{try{await load($('history').value);}catch(e){status(e.message,true);}};
+$('onset').oninput=draw;$('end').oninput=draw;
+$('wave').onclick=e=>{const r=e.currentTarget.getBoundingClientRect();$(e.shiftKey?'end':'onset').value=((e.clientX-r.left)/r.width*duration).toFixed(3);draw();};
+function showHint(){$('speedHint').textContent=hints[$('speed').value];}
+$('speed').onchange=showHint;
+showHint();poll();setInterval(poll,150);
+</script>

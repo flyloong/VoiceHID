@@ -17,9 +17,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("variant", choices=("directions", "defense"))
     parser.add_argument("--synthesis", required=True, type=Path)
+    parser.add_argument("--checkpoint", type=Path, help="use a locally trained quantized model")
     args = parser.parse_args()
     synthesis = args.synthesis.expanduser().resolve()
-    checkpoint = HERE / "models" / f"{args.variant}.pt"
+    checkpoint = args.checkpoint.resolve() if args.checkpoint else HERE / "models" / f"{args.variant}.pt"
     with tempfile.TemporaryDirectory(prefix="voicehid-model-") as directory:
         output = Path(directory)
         sample = output / "selftest.npy"
